@@ -251,6 +251,17 @@ static int WINAPI my_AudioQueuePrime(void *queue, UINT32 frames, UINT32 *prepare
     if (set) { set(queue, ALGORITHM, &mastering, sizeof(mastering)); set(queue, QUALITY, &best, sizeof(best)); }
     return prime(queue, frames, prepared);
 }
+static int (WINAPI *real_LCMapStringEx)(LPCWSTR, DWORD, LPCWSTR, int, LPWSTR, int, LPNLSVERSIONINFO, LPVOID, LPARAM);
+/* Wine rejects LCMAP_LINGUISTIC_CASING with ERROR_INVALID_FLAGS. WinUI uses it when uppercasing AccessKeys and turns that
+   failure into a c0000602 fail-fast. Preserve every other flag and fall back to Wine's ordinary locale case mapping. */
+static int WINAPI my_LCMapStringEx(LPCWSTR locale, DWORD flags, LPCWSTR src, int src_len, LPWSTR dst, int dst_len,
+                                   LPNLSVERSIONINFO version, LPVOID reserved, LPARAM sort_handle)
+{
+    if (!real_LCMapStringEx) { SetLastError(ERROR_PROC_NOT_FOUND); return 0; }
+    return real_LCMapStringEx(locale, flags & ~LCMAP_LINGUISTIC_CASING, src, src_len, dst, dst_len,
+                              version, reserved, sort_handle);
+}
+
 static struct { const char *name; void *fn; } fixes[] = {
     {"AudioQueuePrime", (void *)my_AudioQueuePrime},
     {"RoTransformError", (void *)my_RoTransformError},
@@ -262,6 +273,7 @@ static struct { const char *name; void *fn; } fixes[] = {
     {"CoWaitForMultipleObjects", (void *)my_CoWaitForMultipleObjects},
     {"GetProcAddress", (void *)my_GetProcAddress},
     {"Sleep", (void *)my_Sleep},
+    {"LCMapStringEx", (void *)my_LCMapStringEx},
     {"NtAlpcCreatePort", NULL}, {"NtAlpcAcceptConnectPort", NULL}, {"NtAlpcSendWaitReceivePort", NULL},
     {"NtAlpcDisconnectPort", NULL}, {"NtAlpcConnectPort", NULL}, {"NtAlpcImpersonateClientOfPort", NULL},
     {"NtAlpcQueryInformation", NULL}, {"AlpcInitializeMessageAttribute", NULL}, {"AlpcGetMessageAttribute", NULL},
@@ -459,6 +471,7 @@ static FARPROC WINAPI my_GetProcAddress(HMODULE m, LPCSTR name)
 static void missing_init(void)
 {
     real_GetProcAddress = (void *)GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "GetProcAddress");
+    real_LCMapStringEx = (void *)real_GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "LCMapStringEx");
     real_Sleep = (void *)GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "Sleep");
     HMODULE nt = GetModuleHandleW(L"ntdll.dll");
     NTSTATUS_ (WINAPI *reg)(ULONG, void *, void *, void **) = (void *)GetProcAddress(nt, "LdrRegisterDllNotification");

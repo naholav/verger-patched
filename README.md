@@ -109,10 +109,13 @@ fonts.packages = with pkgs; [ noto-fonts noto-fonts-cjk-sans ];
 ### 3. Set up the desktop part
 
 ```sh
-linux/install.sh --scale 150     # the scale of your monitor in the desktop settings; leave it out for 100 %, or to keep the scale set before
+linux/install.sh --scale 150 --scroll-sensitivity 100
+# scale: the scale of your monitor in the desktop settings;
+# scrolling: 100 = 25 units, higher = faster;
+# omit either option to keep its previous value (100 the first time).
 ```
 
-This step turns on Wine's Wayland driver, sets the scale and the window frame, adds a font with the signs of the app's buttons (own drawings), patches three of Wine's files inside this folder (`ntdll.dll`, `rpcrt4.dll` and `winewayland.so`) and adds "Apple Music (Verger)" to your app menu. It needs a C compiler (`gcc`). With two screens of different scale, give the larger one: the app is told the scale of the screen it is on. Run it again after `setup.sh` has fetched a new Wine or after you change the scale. `linux/install.sh --undo` takes it back. It was tested on Ubuntu only.
+This step turns on Wine's Wayland driver, sets the scale and the window frame, adds a font with the signs of the app's buttons (own drawings), patches three of Wine's files inside this folder (`ntdll.dll`, `rpcrt4.dll` and `winewayland.so`) and adds "Apple Music (Verger)" to your app menu. It needs a C compiler (`gcc`). With two screens of different scale, give the larger one: the app is told the scale of the screen it is on. Run it again after `setup.sh` has fetched a new Wine or after you change the scale or scrolling sensitivity. `linux/install.sh --undo` takes it back. It was tested on Ubuntu only.
 
 ### Updating
 
@@ -180,6 +183,7 @@ To uninstall, run `linux/install.sh --undo` (it removes the launcher), then dele
 | The window stays frozen | start it again and choose "Restart", or use "Force quit" in the launcher's menu |
 | Nothing appears after a start | wait: a stalled start is stopped and repeated by itself, three starts in all, which can take about four minutes. After that, click the icon again and choose "Restart", or use "Force quit" and start again |
 | Blurry picture, or everything too small or too big | close the app and run `linux/install.sh --scale PERCENT` with the scale of your monitor |
+| Touchpad scrolling is too fast or too slow | close the app and run `linux/install.sh --scroll-sensitivity PERCENT`; 100 = 25 units, higher is faster |
 | A song does not show the Lossless sign | see [Sound quality](#sound-quality), point 2 |
 | No sound | check that PipeWire or PulseAudio runs (`pactl info`) |
 | Asian titles show as boxes | install the Noto CJK fonts |

@@ -1,4 +1,4 @@
-/* libwlqueue.so, loaded into Wine's processes by the start script (LD_PRELOAD). Seven things for Wine's Wayland driver:
+/* libwlqueue.so, loaded into Wine's processes by the start script (LD_PRELOAD). Eight things for Wine's Wayland driver:
  *
  * 1. libwayland 1.22 (Ubuntu 24.04) lacks wl_display_create_queue_with_name (added in 1.23). The name is only a debugging label, so
  *    forward to wl_display_create_queue.
@@ -26,6 +26,9 @@
  *    that turns up under a resting pointer is told the pointer's place in the middle of that, up to hundreds of pixels off, and nothing
  *    more until the mouse moves. When no move has come 0.45 s and 1 s later, ask again: a second wl_pointer is told the place at once.
  *    The program hears that the place is right (WM_POINTER_PLACE; stubs/amshim/src/folders.rs drops clicks until then).
+ *
+ * 8. Wine 11.18 ignores continuous wl_pointer.axis events. Accumulate them per frame and synthesize axis_discrete/value120 steps
+ *    only when the compositor did not supply one, so touchpads scroll without doubling a physical mouse wheel.
  *
  * Only calls of winewayland.so and, for 6, libnvidia-egl-wayland.so are looked at; everything else goes through unchanged. No Wayland
  * headers needed. */
@@ -80,6 +83,10 @@ static int (*real_add_listener)(struct wl_proxy *, fn *, void *);
 static void (*real_destroy)(struct wl_proxy *);
 static uint32_t (*real_version)(struct wl_proxy *);
 static void (*real_set_queue)(struct wl_proxy *, struct wl_event_queue *), (*real_queue_destroy)(struct wl_event_queue *);
+#ifndef VERGER_SCROLL_PERCENT
+#define VERGER_SCROLL_PERCENT 100
+#endif
+static int64_t axis_step_fixed = 25 * 256 * 100 / VERGER_SCROLL_PERCENT;
 __attribute__((constructor)) static void init(void)
 {
     real_connect = dlsym(RTLD_NEXT, "wl_display_connect");
@@ -661,6 +668,104 @@ static void on_place(void *data, struct wl_proxy *o, uint32_t serial, void *surf
 static void nothing(void) {}
 static fn question_listener[11] = {(fn)on_place, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing};
 
+/* ---- continuous scrolling (Wine 11.18's axis handler is an empty stub) ---- */
+typedef void (*pointer_discrete_fn)(void *, struct wl_proxy *, uint32_t, int32_t);
+typedef void (*pointer_frame_fn)(void *, struct wl_proxy *);
+struct axis_state {
+    struct wl_proxy *pointer;
+    pointer_discrete_fn discrete;
+    pointer_frame_fn frame;
+    int value120;
+    int64_t remainder[2], pending[2];
+    unsigned char discrete_seen[2];
+};
+static struct axis_state axis_states[8];
+
+static struct axis_state *axis_find_locked(struct wl_proxy *o)
+{
+    for (size_t i = 0; i < sizeof(axis_states) / sizeof(*axis_states); i++)
+        if (axis_states[i].pointer == o) return &axis_states[i];
+    return NULL;
+}
+
+static int axis_wrap(struct wl_proxy *o, fn *impl)
+{
+    uint32_t version = real_version(o);
+    unsigned char *axis = (unsigned char *)impl[4];
+    if (version < 5 || !impl[5] || !axis || *axis != 0xc3) return 0; /* only wrap Wine's bare-ret stub */
+    int value120 = version >= 8;
+    pointer_discrete_fn discrete = (pointer_discrete_fn)(value120 ? impl[9] : impl[8]);
+    if (!discrete) return 0;
+    pthread_mutex_lock(&lock);
+    struct axis_state *s = axis_find_locked(o);
+    if (!s) for (size_t i = 0; i < sizeof(axis_states) / sizeof(*axis_states); i++)
+        if (!axis_states[i].pointer) { s = &axis_states[i]; break; }
+    if (s) {
+        memset(s, 0, sizeof(*s));
+        s->pointer = o; s->discrete = discrete;
+        s->frame = (pointer_frame_fn)impl[5]; s->value120 = value120;
+    }
+    pthread_mutex_unlock(&lock);
+    return s ? (value120 ? 9 : 8) : 0;
+}
+
+static void axis_forget_locked(struct wl_proxy *o)
+{
+    struct axis_state *s = axis_find_locked(o);
+    if (s) memset(s, 0, sizeof(*s));
+}
+
+static int32_t axis_take_steps(int64_t *remainder, int64_t pending)
+{
+    int64_t total = *remainder + pending;
+    *remainder = total % axis_step_fixed;
+    return total / axis_step_fixed;
+}
+
+static void on_axis(void *data, struct wl_proxy *o, uint32_t time, uint32_t axis, int32_t value)
+{
+    (void)data; (void)time;
+    if (axis > 1) return;
+    pthread_mutex_lock(&lock);
+    struct axis_state *s = axis_find_locked(o);
+    if (s) s->pending[axis] += value;
+    pthread_mutex_unlock(&lock);
+}
+
+static void on_axis_discrete(void *data, struct wl_proxy *o, uint32_t axis, int32_t value)
+{
+    pointer_discrete_fn discrete = NULL;
+    pthread_mutex_lock(&lock);
+    struct axis_state *s = axis_find_locked(o);
+    if (s) {
+        if (axis < 2) s->discrete_seen[axis] = 1;
+        discrete = s->discrete;
+    }
+    pthread_mutex_unlock(&lock);
+    if (discrete) discrete(data, o, axis, value);
+}
+
+static void on_frame(void *data, struct wl_proxy *o)
+{
+    pointer_discrete_fn discrete = NULL;
+    int32_t steps[2] = {0, 0};
+    pointer_frame_fn frame = NULL;
+    pthread_mutex_lock(&lock);
+    struct axis_state *s = axis_find_locked(o);
+    if (s) {
+        frame = s->frame; discrete = s->discrete;
+        for (int i = 0; i < 2; i++) {
+            /* A coupled discrete event already represents this motion. Only continuous-only frames are synthesized. */
+            if (s->pending[i] && !s->discrete_seen[i])
+                steps[i] = axis_take_steps(&s->remainder[i], s->pending[i]) * (s->value120 ? 120 : 1);
+            s->pending[i] = 0; s->discrete_seen[i] = 0;
+        }
+    } else frame = pointer_frame;
+    pthread_mutex_unlock(&lock);
+    if (discrete) for (int i = 0; i < 2; i++) if (steps[i]) discrete(data, o, i, steps[i]);
+    if (frame) frame(data, o);
+}
+
 int wl_proxy_add_listener(struct wl_proxy *o, fn *impl, void *data)
 {
     const char *c;
@@ -721,11 +826,13 @@ int wl_proxy_add_listener(struct wl_proxy *o, fn *impl, void *data)
         }
         if (!strcmp(c, "wl_pointer"))
         {
+            int axis_event = axis_wrap(o, impl);
             static fn copy[16]; memcpy(copy, impl, 9 * sizeof(fn));   /* version 5 to 7: nine events; the driver binds no newer one */
             int k = wl_pointer_interface.event_count;
             uint32_t v = real_version(o); if (v >= 8 && k >= 10) copy[9] = impl[9]; if (v >= 9 && k >= 11) copy[10] = impl[10];
             pointer_enter = (void *)impl[0]; copy[0] = (fn)on_enter;
             pointer_leave = (void *)impl[1]; copy[1] = (fn)on_leave; pointer_motion = (void *)impl[2]; copy[2] = (fn)on_motion; pointer_frame = (void *)impl[5];
+            if (axis_event) { copy[4] = (fn)on_axis; copy[5] = (fn)on_frame; copy[axis_event] = (fn)on_axis_discrete; }
             pthread_mutex_lock(&lock); place.pointer = o; place.data = data; pthread_mutex_unlock(&lock);
             return real_add_listener(o, copy, data);
         }
@@ -736,6 +843,7 @@ int wl_proxy_add_listener(struct wl_proxy *o, fn *impl, void *data)
 static void gone(struct wl_proxy *o)
 {
     pthread_mutex_lock(&lock);
+    axis_forget_locked(o);
     if (o == p.pointer) p.pointer = NULL;
     if (o && (o == place.pointer || o == place.seat)) { if (o == place.seat) place.seat = NULL; place.pointer = NULL; __atomic_store_n(&place.since, 0, __ATOMIC_RELAXED); }
     for (int i = 0; i < 16; i++) { if (o && states[i].top == o) { states[i].top = NULL; states[i].serial = 0; states[i].hwnd = NULL; } if (o && states[i].xdg == o) states[i] = (struct state){0}; }

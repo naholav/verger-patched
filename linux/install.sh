@@ -7,16 +7,20 @@ ENTRY="${XDG_DATA_HOME:-$HOME/.local/share}/applications/verger-patched.desktop"
 die() { echo "error: $*" >&2; exit 1; }
 usage() {
   cat <<END
-usage: linux/install.sh [--scale PERCENT]   PERCENT = scale of your monitor in the desktop settings
-                                            (without it: the one set before, 100 the first time)
+usage: linux/install.sh [--scale PERCENT] [--scroll-sensitivity PERCENT]
+                                            --scale PERCENT = scale of your monitor in the desktop settings
+                                            --scroll-sensitivity PERCENT = touchpad sensitivity (100 = 25 units)
+                                            higher sensitivity = faster scrolling
+                                            (without each: the one set before, 100 the first time)
        linux/install.sh --undo              take all of this back
 END
   exit "${1:-0}"
 }
-SCALE= UNDO=0
+SCALE= SCROLL= UNDO=0
 while [ $# -gt 0 ]; do
   case $1 in
     --scale) SCALE=${2:-}; shift; [[ "$SCALE" =~ ^[1-9][0-9]{2}$ ]] || usage 1 ;;
+    --scroll-sensitivity) SCROLL=${2:-}; shift; [[ "$SCROLL" =~ ^([1-9][0-9]{0,2}|1000)$ ]] || usage 1 ;;
     --undo) UNDO=1 ;;
     -h|--help) usage ;;
     *) usage 1 ;;
@@ -47,9 +51,14 @@ if [ $UNDO = 1 ]; then
   "$V/env.sh" wineserver -k || true; "$V/env.sh" wineserver -w
   for f in "$WINEDLLS"/{ntdll,rpcrt4}.dll "$WINESOS/winewayland.so"; do [ ! -f "$f.orig" ] || mv -f "$f.orig" "$f"; done
   ! grep -qsF "Exec=\"$H/start.sh\"" "$ENTRY" || rm -f "$ENTRY"   # only this folder's launcher
-  rm -f "$H/libwlqueue.so" "$H/libmemsect.so" "$H/alive.exe" "$H/stacks.exe" "$H/.stopped" "$H/.reopened"
+  rm -f "$H/libwlqueue.so" "$H/libmemsect.so" "$H/alive.exe" "$H/stacks.exe" "$H/.stopped" "$H/.reopened" "$H/scroll-sensitivity"
   echo "undone; ./apple-music.sh still starts the app"; exit
 fi
+
+if [ -z "$SCROLL" ] && [ -r "$H/scroll-sensitivity" ]; then read -r SCROLL < "$H/scroll-sensitivity"; fi
+[[ "$SCROLL" =~ ^([1-9][0-9]{0,2}|1000)$ ]] || SCROLL=100
+printf '%s\n' "$SCROLL" > "$H/scroll-sensitivity"
+echo "==> Touchpad scrolling, sensitivity $SCROLL % (higher is faster; 100 = 25 units)"
 
 echo "==> helpers"
 x86_64-w64-mingw32-gcc -O2 -s -mwindows -o "$H/alive.exe" "$H/alive.c"
@@ -58,7 +67,7 @@ lib() {   # lib <name> <more for the compiler>
   local n="$1"; shift; cc -O2 -s -shared -fPIC -o "$H/lib$n.so.new" "$H/$n.c" "$@" && mv -f "$H/lib$n.so.new" "$H/lib$n.so"
 }
 # Ubuntu's package has the library without the name that the linker looks for
-lib wlqueue -l:libwayland-client.so.0 -ldl
+lib wlqueue -l:libwayland-client.so.0 -ldl -DVERGER_SCROLL_PERCENT=$SCROLL
 lib memsect -ldl || { rm -f "$H/libmemsect.so"; echo "without libmemsect.so: Wine keeps shared memory in files in /tmp"; }
 
 echo "==> patches for Wine"

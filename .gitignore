@@ -46,3 +46,4 @@ linux/*.so
 linux/.start.lock
 linux/.stopped
 linux/.reopened
+linux/scroll-sensitivity
