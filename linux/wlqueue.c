@@ -1,4 +1,4 @@
-/* libwlqueue.so, loaded into Wine's processes by the start script (LD_PRELOAD). Seven things for Wine's Wayland driver:
+/* libwlqueue.so, loaded into Wine's processes by the start script (LD_PRELOAD). Eight things for Wine's Wayland driver:
  *
  * 1. libwayland 1.22 (Ubuntu 24.04) lacks wl_display_create_queue_with_name (added in 1.23). The name is only a debugging label, so
  *    forward to wl_display_create_queue.
@@ -26,6 +26,11 @@
  *    that turns up under a resting pointer is told the pointer's place in the middle of that, up to hundreds of pixels off, and nothing
  *    more until the mouse moves. When no move has come 0.45 s and 1 s later, ask again: a second wl_pointer is told the place at once.
  *    The program hears that the place is right (WM_POINTER_PLACE; stubs/amshim/src/folders.rs drops clicks until then).
+ *
+ * 8. What lies on what. The driver puts a small window (menu, panel, the value beside a slider) and each part of a window anew "right above
+ *    the window" whenever it changes, which is the lowest place: under the page, until the page itself has been placed again. In between
+ *    the desktop shows the window without it, so a panel flickers while its slider is moved, and the window's buttons can too. So here
+ *    everything stays where it was made, the newest highest, and of a window's parts only the largest one, the page, is put lowest.
  *
  * Only calls of winewayland.so and, for 6, libnvidia-egl-wayland.so are looked at; everything else goes through unchanged. No Wayland
  * headers needed. */
@@ -267,7 +272,8 @@ static uint32_t states_of(void *hwnd)   /* those that the desktop has named last
     pthread_mutex_unlock(&lock);
     return bits;
 }
-static struct { void *surface, *parent; } parts[64];    /* the driver draws into a surface of its own that lies on the window's */
+static struct part { void *surface, *parent; struct wl_proxy *sub; uint32_t area; } parts[64];    /* the driver draws into a surface of its own that lies on the window's; sub: NULL when it lies nowhere now */
+static struct { struct wl_proxy *view; void *surface; } views[128];
 static int of_window(const void *surface)      /* does it show a real window, not a menu or a list? */
 {
     for (int i = 0; i < 64; i++) if (parts[i].surface == surface && surface) { surface = parts[i].parent; break; }
@@ -336,8 +342,19 @@ static void drop_question(void)         /* lock held, the driver's thread */
 /* A window that gets a smaller scale: were the driver told at once, its pixels, still those of the old scale, would count as more of the
  * desktop's units for a moment. From 200 to 100 % the window would be twice as large, stand out of the screen, be pushed back onto the
  * one it came from, get the old scale again, and so on. So the program changes its size first; the driver hears of the scale when the
- * new size goes to the desktop, or after HOLD_MS. */
+ * new size goes to the desktop, or after HOLD_MS.
+ * The same when the program's first window opens on the smaller of two scales: it is made for the larger one (2880 pixels wide), would be
+ * wider than that screen, be pushed over the edge of the other one and get the scale of that. So until it is on a screen and has the size
+ * for it, the driver has the largest scale of all screens. */
 #define HOLD_MS 1500
+#define NOT_SHOWN INT64_MAX
+static int shown;                       /* a window has been on a screen: from then on the program makes its windows for the scale it knows */
+static uint32_t largest_scale(void)             /* lock held */
+{
+    uint32_t big = 0, own;
+    for (int i = 0; i < 16; i++) if (screens[i].output && screens[i].size && (own = own_scale(&screens[i])) > big) big = own;
+    return big;
+}
 static struct node *held_over(int64_t t)        /* lock held */
 {
     for (struct node *n = nodes; n; n = n->next) if (n->held && n->until <= t) return n;
@@ -445,7 +462,7 @@ static void *watch(void *unused)        /* sleeps for good while nothing is outs
             if (due <= t) { ask = 1; due = t + 500; }
             if (!next || due < next) next = due;
         }
-        for (struct node *n = nodes; n; n = n->next) if (n->held)
+        for (struct node *n = nodes; n; n = n->next) if (n->held && n->until != NOT_SHOWN)
         {
             int64_t due = n->until;
             if (due <= t) { ask = 1; due = t + 20; }
@@ -525,6 +542,33 @@ static void on_release(void *data, struct wl_proxy *b)
     pthread_mutex_unlock(&lock);
     if (next) next(data, b);
 }
+/* 8: what the driver makes new lies on top of all else. So only one order is ever needed: the largest part right above the window. Lock held,
+ * also while the request is sent: another thread may be about to end that part, and the desktop ends a program that names what is gone. */
+static int is_window(const void *surface) { for (struct node *n = nodes; n; n = n->next) if (n->surface == surface) return 1; return 0; }
+static struct part *page_of(const void *parent)
+{
+    struct part *page = NULL;
+    for (int i = 0; i < 64; i++) if (parts[i].sub && parts[i].parent == parent && parts[i].area > (page ? page->area : 0) && !is_window(parts[i].surface)) page = &parts[i];
+    return page;
+}
+static void lowest(struct part *t) { union wl_argument a[1] = {{.o = t->parent}}; wl_proxy_marshal_array_flags(t->sub, 2, NULL, real_version(t->sub), 0, a); }
+static int placed(struct wl_proxy *o, uint32_t op, union wl_argument *a)      /* 1: done here */
+{
+    const char *c = wl_proxy_get_class(o); int done = 0; struct part *page;
+    if (op != 2 || c[0] != 'w' || (strcmp(c, "wl_subsurface") && strcmp(c, "wp_viewport"))) return 0;
+    pthread_mutex_lock(&lock);
+    if (c[1] == 'l') { for (int i = 0; i < 64; i++) if (parts[i].sub == o && parts[i].parent == a[0].o) { if (page_of(a[0].o) == &parts[i]) lowest(&parts[i]); done = 1; break; } }
+    else for (int i = 0; i < 128; i++) if (views[i].view == o)
+    {
+        uint32_t area = a[0].i > 0 && a[1].i > 0 ? (uint32_t)a[0].i * (uint32_t)a[1].i : 0;
+        for (int k = 0; area && k < 64; k++) if (parts[k].sub && parts[k].surface == views[i].surface && parts[k].area != area)
+        { parts[k].area = area; if ((page = page_of(parts[k].parent))) lowest(page); }
+        break;
+    }
+    pthread_mutex_unlock(&lock);
+    return done;
+}
+
 /* requests that matter here, after they have been sent */
 static void requested(struct wl_proxy *o, uint32_t op, const struct wl_interface *iface, union wl_argument *a, struct wl_proxy *r)
 {
@@ -536,13 +580,15 @@ static void requested(struct wl_proxy *o, uint32_t op, const struct wl_interface
     {
         int i, k = -1;
         for (i = 0; i < 64; i++) { if (parts[i].surface == a[1].o) { k = i; break; } if (!parts[i].surface && k < 0) k = i; }
-        if (k >= 0) { parts[k].surface = a[1].o; parts[k].parent = a[2].o; }
+        if (k >= 0) parts[k] = (struct part){.surface = a[1].o, .parent = a[2].o, .sub = r};
     }
+    else if (r && iface && op == 1 && !strcmp(iface->name, "wp_viewport"))
+    { for (int i = 0; i < 128; i++) if (!views[i].view) { views[i].view = r; views[i].surface = a[1].o; break; } }
     else if (r && iface && op == 1 && !strcmp(iface->name, "xdg_toplevel")) { if ((t = state_of(o))) { t->top = r; start_watch(); } }
     else if (!iface && op == 3 && (t = state_of(o)))     /* the window's size in units */
     {
         if (t->gw != a[2].i || t->gh != a[3].i)
-            for (struct node *n = nodes; n; n = n->next) if (n->surface == t->surface && n->held) { n->until = 0; run_on(driver_queue, unanswered_listener); pthread_cond_signal(&wake); }
+            for (struct node *n = nodes; n; n = n->next) if (n->surface == t->surface && n->held && n->size) { n->until = 0; run_on(driver_queue, unanswered_listener); pthread_cond_signal(&wake); }
         t->gw = a[2].i; t->gh = a[3].i;
     }
     else if (!iface && op == 4 && (t = state_of(o))) t->acked = a[0].u;
@@ -557,18 +603,23 @@ static void requested(struct wl_proxy *o, uint32_t op, const struct wl_interface
 
 static void on_scale(void *data, struct wl_proxy *o, uint32_t scale)
 {
-    struct node *n; void *hwnd, *surface; uint32_t size, own, held; void (*next)(void *, struct wl_proxy *, uint32_t);
+    struct node *n; void *hwnd, *surface; uint32_t size, own, pass = scale, big; void (*next)(void *, struct wl_proxy *, uint32_t);
     pthread_mutex_lock(&lock);
     for (n = nodes; n && (n != data || n->scale_obj != o); n = n->next) ;
     if (!n) { pthread_mutex_unlock(&lock); return; }        /* its window's thread has just taken it away */
-    size = n->size; own = n->own; hwnd = n->hwnd; surface = n->surface; next = n->orig;
+    size = n->size; own = n->own; hwnd = n->hwnd; surface = n->surface; next = n->orig; big = largest_scale();
     n->scale = scale / 120.0; n->told = scale; n->held = 0;
-    if (scale < n->driver && size)      /* on a screen already; and the desktop does not decide its size */
-        for (int i = 0; i < 16; i++) if (states[i].top && states[i].surface == surface && states[i].gw && !(states[i].bits & FILLS)) { n->held = scale; n->until = now_ms() + HOLD_MS; pthread_cond_signal(&wake); }
-    if (!(held = n->held)) n->driver = scale;
+    for (int i = 0; i < 16; i++) if (states[i].top && states[i].surface == surface)
+    {
+        if (!shown && scale < big) { n->held = scale; n->until = NOT_SHOWN; pass = big; }
+        /* on a screen already; and the desktop does not decide its size */
+        else if (scale < n->driver && size && states[i].gw && !(states[i].bits & FILLS)) { n->held = scale; n->until = now_ms() + HOLD_MS; pass = 0; pthread_cond_signal(&wake); }
+    }
+    if (pass == n->driver && n->held) pass = 0;
+    if (pass) n->driver = pass;
     if (n->surface == p.surface && p.surface) show_pointer();
     pthread_mutex_unlock(&lock);
-    if (!held) next(hwnd, o, scale);
+    if (pass) next(hwnd, o, pass);
     tell(hwnd, scale, own, size, (void *)next);
     tell_state(surface, hwnd, scale, (void *)next);
 }
@@ -586,6 +637,13 @@ static void on_screen(void *surface, void *output, int enter)
         if (enter) n->on |= 1u << i; else n->on &= ~(1u << i);
         if (n->on && !(n->on & (n->on - 1)) && (size = screens[__builtin_ctz(n->on)].size) && (own = own_scale(&screens[__builtin_ctz(n->on)]), size != n->size || own != n->own))
         { n->size = size; n->own = own; hwnd = n->hwnd; scale = n->told; code = (void *)n->orig; }
+        if (n->size) shown = 1;
+        if (enter && n->held && n->until == NOT_SHOWN)
+        {
+            n->until = now_ms() + HOLD_MS;
+            for (int k = 0; k < 16; k++) if (states[k].top && states[k].surface == surface && (states[k].bits & FILLS)) { n->until = 0; run_on(driver_queue, unanswered_listener); }
+            pthread_cond_signal(&wake);
+        }
     }
     pthread_mutex_unlock(&lock);
     if (hwnd && scale) tell(hwnd, scale, own, size, code);
@@ -739,7 +797,8 @@ static void gone(struct wl_proxy *o)
     if (o == p.pointer) p.pointer = NULL;
     if (o && (o == place.pointer || o == place.seat)) { if (o == place.seat) place.seat = NULL; place.pointer = NULL; __atomic_store_n(&place.since, 0, __ATOMIC_RELAXED); }
     for (int i = 0; i < 16; i++) { if (o && states[i].top == o) { states[i].top = NULL; states[i].serial = 0; states[i].hwnd = NULL; } if (o && states[i].xdg == o) states[i] = (struct state){0}; }
-    for (int i = 0; i < 64; i++) if (o && parts[i].surface == (void *)o) parts[i].surface = parts[i].parent = NULL;
+    for (int i = 0; i < 64; i++) if (o && (parts[i].surface == (void *)o || parts[i].parent == (void *)o)) parts[i] = (struct part){0}; else if (o && parts[i].sub == o) parts[i].sub = NULL;
+    for (int i = 0; i < 128; i++) if (o && (views[i].view == o || views[i].surface == (void *)o)) { views[i].view = NULL; views[i].surface = NULL; }
     for (int i = 0; i < 64; i++) { if (o && pictures[i].buffer == o) pictures[i] = (struct picture){0}; if (o && pictures[i].surface == o) { pictures[i].surface = NULL; pictures[i].shown = 0; } }
     for (int i = 0; i < 16; i++) if (o && screens[i].output == o)
     {
@@ -785,6 +844,7 @@ struct wl_proxy *wl_proxy_marshal_flags(struct wl_proxy *o, uint32_t op, const s
     va_end(v);
     if (iface && op == 0 && n == 4 && a[0].u == FAKE_NAME && !strcmp(iface->name, "wp_cursor_shape_manager_v1")) return (void *)&fake_manager;
     if (flags & DESTROY) gone(o);
+    else if (!iface && op == 2 && from_driver(__builtin_return_address(0)) && placed(o, op, a)) return NULL;
     r = wl_proxy_marshal_array_flags(o, op, iface, ver, flags, a);
     if (!(flags & DESTROY) && (iface ? op == 1 || op == 2 : op == 1 || op == 3 || op == 4 || op == 6)) requested(o, op, iface, a, r);
     if (r && iface && op == 0 && n == 1 && !strcmp(iface->name, "wl_pointer") && from_driver(__builtin_return_address(0)))
