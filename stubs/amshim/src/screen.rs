@@ -184,6 +184,15 @@ thread_local! {
 #[repr(C)]
 struct Placement { size: u32, flags: u32, show: u32, min: [i32; 2], max: [i32; 2], normal: [i32; 4] }
 
+/// Writes the size that a maximized window goes back to. The window itself stays where it is: Wine would move it to `p.max` as well, and
+/// adds to that the corner of the screen that `p.normal` is on. In a wrong place the clicks beyond the end of Wine's desktop are lost.
+unsafe fn go_back_to(h: usize, p: &Placement) {
+    let (mut r, mut now) = ([0i32; 4], [0i32; 4]);
+    let known = GetWindowRect(h, &mut r) != 0;
+    SetWindowPlacement(h, p);
+    if known && GetWindowRect(h, &mut now) != 0 && now[..2] != r[..2] { SetWindowPos(h, 0, r[0], r[1], 0, 0, 0x615); }
+}
+
 /// The size that each maximized window goes back to, read while it is maximized: afterwards Wine has lost it.
 static NORMAL: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
 unsafe fn keep_normal(h: usize) {
@@ -282,7 +291,7 @@ unsafe fn pass_on(h: usize, scales: u64, size: u32) {
             SetWindowPos(h, 0, n[0], n[1], n[2] - n[0], n[3] - n[1], 0x614 | (full || decided) as u32);
             if full && p.normal != [0; 4] {   // the size it goes back to
                 p.normal = crate::keep::place(p.normal, a, b, want);
-                SetWindowPlacement(h, &p);
+                go_back_to(h, &p);
             }
             if dpi != old && AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(h), -4) != 0 {
                 let mut kids: Vec<usize> = Vec::new();
@@ -305,7 +314,11 @@ unsafe fn pass_on(h: usize, scales: u64, size: u32) {
     if let (true, true, Some(s)) = (settled, IsZoomed(h) != 0 && GetWindowPlacement(h, &mut p) != 0, work(to)) {
         let is = [p.normal[2] - p.normal[0], p.normal[3] - p.normal[1]];
         let fits = crate::keep::fitting(is, [s[2] - s[0], s[3] - s[1]]);
-        if fits != is { p.normal = crate::keep::place(p.normal, s, s, fits); SetWindowPlacement(h, &p); }
+        if fits != is {
+            let n = p.normal;   // read against its screen
+            p.normal = crate::keep::place([n[0] + s[0], n[1] + s[1], n[2] + s[0], n[3] + s[1]], s, s, fits);
+            go_back_to(h, &p);
+        }
         crate::diag::trace(&format!("screen: scale {scale}/120, goes back to {:?}", p.normal));
     }
     keep_normal(h);

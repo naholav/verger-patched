@@ -601,14 +601,28 @@ static void requested(struct wl_proxy *o, uint32_t op, const struct wl_interface
     pthread_mutex_unlock(&lock);
 }
 
+static int near(uint32_t a, uint32_t b) { return a <= b + 1 && b <= a + 1; }
+/* The screen of a window that lies on one alone; 1: it is another one than before. A window that is minimised shrinks towards its sign in
+ * the dock, over other screens too, and is not named on its own screen again when it is back. It keeps the scale of its screen on the way:
+ * so one that has the scale of the screen it was on, and not that of the new one, has not moved. */
+static int moved(struct node *n)                /* lock held */
+{
+    const struct screen *s; uint32_t own;
+    if (!n->on || n->on & (n->on - 1)) return 0;
+    s = &screens[__builtin_ctz(n->on)];
+    if (!s->size || !(own = own_scale(s)) || (s->size == n->size && own == n->own)) return 0;
+    if (n->size && near(n->told, n->own) && !near(n->told, own)) return 0;
+    n->size = s->size; n->own = own;
+    return 1;
+}
 static void on_scale(void *data, struct wl_proxy *o, uint32_t scale)
 {
     struct node *n; void *hwnd, *surface; uint32_t size, own, pass = scale, big; void (*next)(void *, struct wl_proxy *, uint32_t);
     pthread_mutex_lock(&lock);
     for (n = nodes; n && (n != data || n->scale_obj != o); n = n->next) ;
     if (!n) { pthread_mutex_unlock(&lock); return; }        /* its window's thread has just taken it away */
+    n->scale = scale / 120.0; n->told = scale; n->held = 0; moved(n);
     size = n->size; own = n->own; hwnd = n->hwnd; surface = n->surface; next = n->orig; big = largest_scale();
-    n->scale = scale / 120.0; n->told = scale; n->held = 0;
     for (int i = 0; i < 16; i++) if (states[i].top && states[i].surface == surface)
     {
         if (!shown && scale < big) { n->held = scale; n->until = NOT_SHOWN; pass = big; }
@@ -635,8 +649,7 @@ static void on_screen(void *surface, void *output, int enter)
     if (n && output && i < 16)
     {
         if (enter) n->on |= 1u << i; else n->on &= ~(1u << i);
-        if (n->on && !(n->on & (n->on - 1)) && (size = screens[__builtin_ctz(n->on)].size) && (own = own_scale(&screens[__builtin_ctz(n->on)]), size != n->size || own != n->own))
-        { n->size = size; n->own = own; hwnd = n->hwnd; scale = n->told; code = (void *)n->orig; }
+        if (moved(n)) { size = n->size; own = n->own; hwnd = n->hwnd; scale = n->told; code = (void *)n->orig; }
         if (n->size) shown = 1;
         if (enter && n->held && n->until == NOT_SHOWN)
         {
