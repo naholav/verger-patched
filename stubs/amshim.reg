@@ -24,6 +24,11 @@ Windows Registry Editor Version 5.00
 [HKEY_CURRENT_USER\Software\Wine\AppDefaults\AppleMusic.exe\DllOverrides]
 "d3dcompiler_47"="native,builtin"
 
+; WebView2 needs win7 to avoid a GPU abort and one X11 sign-in: Wayland cannot
+; paint its cross-process child windows (Wine bug 35456). See README troubleshooting.
+[HKEY_CURRENT_USER\Software\Wine\AppDefaults\msedgewebview2.exe]
+"Version"="win7"
+
 [HKEY_LOCAL_MACHINE\Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Storage.ApplicationData]
 "DllPath"="C:\\windows\\system32\\amshim.dll"
 

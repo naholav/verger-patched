@@ -184,6 +184,7 @@ To uninstall, run `linux/install.sh --undo` (it removes the launcher), then dele
 | No sound | check that PipeWire or PulseAudio runs (`pactl info`) |
 | Asian titles show as boxes | install the Noto CJK fonts |
 | `setup.sh` stops on a checksum error | delete `.setup-downloads/` and run it again |
+| The window that requests an SMS code stays blank | Two things are needed. Keep `msedgewebview2.exe` at Windows 7 (set by `stubs/amshim.reg`); without it WebView2's GPU process aborts on either driver. And WebView2 draws its page in a child window owned by another process, which Wine's Wayland driver cannot paint ([Wine bug 35456](https://bugs.winehq.org/show_bug.cgi?id=35456)); the X11 driver can. So, with the app closed, switch to X11 with `./env.sh wine reg add 'HKCU\Software\Wine\Drivers' /v Graphics /t REG_SZ /d x11 /f`, start the app and sign in, then close it and switch back with `./env.sh wine reg add 'HKCU\Software\Wine\Drivers' /v Graphics /t REG_SZ /d wayland,x11 /f`. The session is kept |
 
 Lines such as `err:combase:RoGetActivationFactory Failed to find library` or `Wayland compositor doesn't support` are normal Wine noise.
 
